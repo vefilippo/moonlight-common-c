@@ -1,4 +1,5 @@
 #include "Limelight-internal.h"
+#include "IdrRequestPacing.h"
 
 // This is a private header, but it just contains some time macros
 #include <enet/time.h>
@@ -1589,6 +1590,9 @@ static void invalidateRefFramesFunc(void* context) {
 }
 
 static void requestIdrFrameFunc(void* context) {
+    bool sentBefore = false;
+    uint64_t lastSentMs = 0;
+
     while (!PltIsThreadInterrupted(&requestIdrFrameThread)) {
         PltWaitForEvent(&idrFrameRequiredEvent);
         PltClearEvent(&idrFrameRequiredEvent);
@@ -1598,11 +1602,26 @@ static void requestIdrFrameFunc(void* context) {
             return;
         }
 
+        // During a loss storm, merge the requests made within IDR_REQUEST_MIN_INTERVAL_MS
+        // of the last one into a single request (see IdrRequestPacing.h).
+        int waitMs = idrRequestWaitMs(sentBefore, lastSentMs, PltGetMillis());
+        if (waitMs > 0) {
+            PltSleepMsInterruptible(&requestIdrFrameThread, waitMs);
+            if (stopping || PltIsThreadInterrupted(&requestIdrFrameThread)) {
+                return;
+            }
+
+            // Requests made while we waited are satisfied by the one we send now
+            PltClearEvent(&idrFrameRequiredEvent);
+        }
+
         // Any pending reference frame invalidation requests are now redundant
         freeBasicLbqList(LbqFlushQueueItems(&invalidReferenceFrameTuples));
 
         // Request the IDR frame
         requestIdrFrame();
+        sentBefore = true;
+        lastSentMs = PltGetMillis();
     }
 }
 
